@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8" />
+<title>Arcade Puzzle — Smooth Penetration & Pause</title>
+<style>
+  :root{
+    --bg:#222;
+    --panel:#333;
+    --wall:#444;
+    --player:#0f0;
+    --enemy:#f00;
+    --exit:#08f;
+    --coin:#ff0;
+  }
+  html,body{height:100%;margin:0;background:var(--bg);color:#fff;font-family:system-ui,Segoe UI,Arial}
+  .wrap{display:flex;flex-direction:column;align-items:center;padding:12px}
+  canvas{background:var(--panel);border:3px solid #444;border-radius:8px;display:block}
+  #hud{margin-top:12px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+  .badge{background:#00000022;padding:6px 10px;border-radius:999px;font-weight:600}
+  #toast{position:relative;height:0}
+  .toast-msg{position:absolute;left:50%;transform:translateX(-50%);top:-48px;background:#00000066;padding:8px 14px;border-radius:10px;border:1px solid #fff2;opacity:0;transition:.28s;backdrop-filter:blur(4px)}
+  .toast-msg.show{opacity:1;top:-10px}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <canvas id="gameCanvas" width="960" height="640"></canvas>
+    <div id="toast"><div id="toastMsg" class="toast-msg"></div></div>
+    <div id="hud">
+      <div class="badge" id="lvl">Рівень: 1</div>
+      <div class="badge" id="coins">Зірки: 0/0</div>
+      <div class="badge">Керування: WASD / ←↑→↓</div>
+    </div>
+  </div>
+
+<script>
+/* ================== Константи і стан ================== */
+const COLOR_PLAYER = '#0f0';
+const COLOR_ENEMY  = '#f00';
+const COLOR_EXIT   = '#08f';
+const COLOR_COIN   = '#ff0';
+const COLOR_WALL   = '#444';
+const COLOR_PANEL  = '#333';
+
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+let BASE_ROWS = 6;
+let BASE_COLS = 9;
+const AXIS_CYCLE = ['col','row','col','row','col'];
+
+let levelIndex = 1;
+let GRID_COLS = BASE_COLS, GRID_ROWS = BASE_ROWS;
+let TILE = 24, OFFSET_X = 0, OFFSET_Y = 0;
+
+const PLAYER_SPEED = 2;
+const ENEMY_SPEED_BASE = 0.5;
+const TURN_PAUSE = 1; // секунда паузи перед реверсом у стіні/за полем
+
+let map = []; // 0-floor,1-wall,2-coin,3-exit
+let player = { x:0, y:0, size:0, speed: PLAYER_SPEED };
+let enemies = []; // {x,y,size,vx,vy,penetrating,wallGx,wallGy,wait,origVx,origVy}
+let coinsTotal = 0, coinsTaken = 0;
+
+/* ввід */
+const keys = {};
+document.addEventListener('keydown', e => keys[e.key] = true);
+document.addEventListener('keyup',   e => keys[e.key] = false);
+function resetKeys(){ for(const k in keys) keys[k] = false; }
+
+/* утиліти */
+function shuffle(a){ for(let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } return a; }
+function inBounds(gx,gy){ return gx >= 0 && gy >= 0 && gx < GRID_COLS && gy < GRID_ROWS; }
+function neighbors4(gx,gy){ return [[gx+1,gy],[gx-1,gy],[gx,gy+1],[gx,gy-1]].filter(([x,y])=>inBounds(x,y)); }
+
+/* перерахунок сітки/тайлу */
+function recalcGridForLevel(lvl){
+  let rows = BASE_ROWS, cols = BASE_COLS;
+  if(lvl > 1){
+    for(let step = 2; step <= lvl; step++){
+      const axis = AXIS_CYCLE[(step-2) % AXIS_CYCLE.length];
+      if(axis === 'row') rows++; else cols++;
+    }
+  }
+
+  GRID_ROWS = rows; 
+  GRID_COLS = cols;
+
+  // враховуємо додатковий рядок і стовпець ДЛЯ РАМКИ
+  const totalRows = GRID_ROWS + 1;
+  const totalCols = GRID_COLS + 1;
+
+  TILE = Math.floor(Math.min(canvas.width / totalCols, canvas.height / totalRows));
+  if(TILE < 8) TILE = 8;
+
+  OFFSET_X = Math.floor((canvas.width  - TILE * totalCols) / 2);
+  OFFSET_Y = Math.floor((canvas.height - TILE * totalRows) / 2);
+
+  player.size = Math.floor(TILE * 0.6);
+}
+
+
+
+/* BFS для виходу */
+function bfsDistances(sx,sy){
+  const dist = Array.from({length:GRID_ROWS}, ()=>Array(GRID_COLS).fill(Infinity));
+  const q = [[sx,sy]];
+  dist[sy][sx] = 0;
+  while(q.length){
+    const [x,y] = q.shift();
+    for(const [nx,ny] of neighbors4(x,y)){
+      if(map[ny][nx] !== 1 && dist[ny][nx] === Infinity){
+        dist[ny][nx] = dist[y][x] + 1;
+        q.push([nx,ny]);
+      }
+    }
+  }
+  return dist;
+}
+
+/* =========== Генерація рівня =========== */
+function generateLevel(lvl){
+  levelIndex = lvl;
+  recalcGridForLevel(lvl);
+
+  map = Array.from({length:GRID_ROWS}, ()=>Array(GRID_COLS).fill(1));
+
+  // carve maze (backtracking, step 2)
+  let startGx = 1, startGy = 1;
+  if(!inBounds(startGx,startGy)){ startGx = 0; startGy = 0; }
+  map[startGy][startGx] = 0;
+  const stack = [[startGx,startGy]];
+  const dirs = [[2,0],[-2,0],[0,2],[0,-2]];
+  while(stack.length){
+    const [x,y] = stack[stack.length-1];
+    const shuffled = shuffle(dirs.slice());
+    let carved = false;
+    for(const [dx,dy] of shuffled){
+      const nx = x + dx, ny = y + dy;
+      const mx = x + dx/2, my = y + dy/2;
+      if(inBounds(nx,ny) && map[ny][nx] === 1 && inBounds(mx,my) && map[my][mx] === 1){
+        map[my][mx] = 0; map[ny][nx] = 0; stack.push([nx,ny]); carved = true; break;
+      }
+    }
+    if(!carved) stack.pop();
+  }
+
+
+
+  // трохи отворів
+  const EXTRA_OPENINGS = 0.06;
+  for(let y=1;y<GRID_ROWS-1;y++){
+    for(let x=1;x<GRID_COLS-1;x++){
+      if(map[y][x] === 1 && Math.random() < EXTRA_OPENINGS) map[y][x] = 0;
+    }
+  }
+
+    map.push(Array(GRID_COLS).fill(1));
+    GRID_ROWS++;
+
+    for (let y = 0; y < GRID_ROWS; y++) {
+    map[y].push(1); // додаємо 1 стіну в кінець кожного рядка
+    }
+    GRID_COLS++; // збільшуємо кількість стовпців
+
+  // старт гравця
+  positionPlayerAt(startGx, startGy);
+  resetKeys();
+
+  // вихід — найдальша точка
+  const dist = bfsDistances(startGx,startGy);
+  let best = -1, exitX = startGx, exitY = startGy;
+  for(let y=0;y<GRID_ROWS;y++) for(let x=0;x<GRID_COLS;x++){
+    if(map[y][x] !== 1 && dist[y][x] !== Infinity && dist[y][x] > best){
+      best = dist[y][x]; exitX = x; exitY = y;
+    }
+  }
+  if(inBounds(exitX,exitY)) map[exitY][exitX] = 3;
+
+  // монети = 1 + 2*(lvl-1)
+  coinsTaken = 0;
+  const requestedCoins = Math.max(1, 1 + 2*(lvl-1));
+  const floorCells = [];
+  for(let y=0;y<GRID_ROWS;y++) for(let x=0;x<GRID_COLS;x++) if(map[y][x] === 0) floorCells.push([x,y]);
+  shuffle(floorCells);
+  coinsTotal = Math.min(requestedCoins, Math.max(0, floorCells.length - 2));
+  for(let i=0, placed=0; i<floorCells.length && placed<coinsTotal; i++){
+    const [cx,cy] = floorCells[i];
+    if((cx === startGx && cy === startGy) || map[cy][cx] === 3) continue;
+    map[cy][cx] = 2; placed++;
+  }
+
+  // вороги = levelIndex
+  enemies = [];
+  const requestedEnemies = Math.max(1, lvl);
+  const enemyCandidates = floorCells.filter(([x,y]) => dist[y][x] !== Infinity && dist[y][x] > Math.max(2, Math.floor(best*0.25)));
+  shuffle(enemyCandidates);
+  for(let i=0;i<requestedEnemies && i<enemyCandidates.length;i++){
+    const [ex,ey] = enemyCandidates[i];
+    enemies.push(createEnemyAtGrid(ex,ey,lvl));
+  }
+  if(enemies.length < requestedEnemies){
+    for(let i=0;i<floorCells.length && enemies.length<requestedEnemies;i++){
+      const [ex,ey] = floorCells[i];
+      if(map[ey][ex] === 0) enemies.push(createEnemyAtGrid(ex,ey,lvl));
+    }
+  }
+
+  updateHUD();
+  flashToast(`Рівень ${lvl}`);
+}
+
+/* позиція гравця */
+function positionPlayerAt(gx,gy){
+  player.x = OFFSET_X + gx * TILE + Math.floor((TILE - player.size)/2);
+  player.y = OFFSET_Y + gy * TILE + Math.floor((TILE - player.size)/2);
+  player.speed = PLAYER_SPEED;
+}
+
+/* створення ворога */
+function createEnemyAtGrid(gx,gy,lvl){
+  const horizontal = Math.random() < 0.5;
+  const speed = ENEMY_SPEED_BASE + 0;
+  return {
+    x: OFFSET_X + gx * TILE + TILE/2,
+    y: OFFSET_Y + gy * TILE + TILE/2,
+    size: Math.max(8, Math.floor(TILE * 0.5)),
+    vx: horizontal ? speed : 0,
+    vy: horizontal ? 0 : speed,
+    penetrating: false,
+    wallGx: null,
+    wallGy: null,
+    wait: 0,
+    origVx: 0,
+    origVy: 0
+  };
+}
+
+/* колізії */
+function canMovePixel(px,py,size){
+  const left   = Math.floor((px - OFFSET_X) / TILE);
+  const right  = Math.floor((px + size - 1 - OFFSET_X) / TILE);
+  const top    = Math.floor((py - OFFSET_Y) / TILE);
+  const bottom = Math.floor((py + size - 1 - OFFSET_Y) / TILE);
+  const cells = [[left,top],[right,top],[left,bottom],[right,bottom]];
+  return cells.every(([cx,cy]) => inBounds(cx,cy) && map[cy][cx] !== 1);
+}
+function rectsOverlap(ax,ay,aw,ah,bx,by,bw,bh){
+  return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+}
+
+/* ========= UPDATE with dt (for wait timers) ========= */
+let lastTime = null;
+function update(dt){
+  // рух гравця
+  let dx = 0, dy = 0;
+  if(keys['a'] || keys['ArrowLeft'])  dx -= player.speed;
+  if(keys['d'] || keys['ArrowRight']) dx += player.speed;
+  if(keys['w'] || keys['ArrowUp'])    dy -= player.speed;
+  if(keys['s'] || keys['ArrowDown'])  dy += player.speed;
+
+  if(dx !== 0 && canMovePixel(player.x + dx, player.y, player.size)) player.x += dx;
+  if(dy !== 0 && canMovePixel(player.x, player.y + dy, player.size)) player.y += dy;
+
+  const centerGX = Math.floor((player.x + player.size/2 - OFFSET_X) / TILE);
+  const centerGY = Math.floor((player.y + player.size/2 - OFFSET_Y) / TILE);
+
+  if(inBounds(centerGX, centerGY) && map[centerGY][centerGX] === 2){
+    map[centerGY][centerGX] = 0;
+    coinsTaken++;
+    updateHUD();
+  }
+
+  // вороги
+  for(const e of enemies){
+    // якщо ворог в стані waiting (пауза перед реверсом)
+    if(e.wait > 0){
+      e.wait -= dt;
+      if(e.wait <= 0){
+        // час вичерпано — встановлюємо реверс і дозволяємо рухатися назад
+        // реверс за origVx/origVy (вони збережені при старті проникнення)
+        e.vx = -e.origVx;
+        e.vy = -e.origVy;
+        e.wait = 0;
+        // після цього він не має бути penetrating — він буде виходити назад
+        e.penetrating = false;
+        e.wallGx = null; e.wallGy = null;
+      } else {
+        // під час паузи не рухаємось
+        // перевірка колізії все одно можлива (за вимогою)
+        if(rectsOverlap(player.x,player.y,player.size,player.size, e.x - e.size/2, e.y - e.size/2, e.size, e.size)){
+          resetKeys();
+          generateLevel(levelIndex);
+          return;
+        }
+        continue; // next enemy
+      }
+    }
+
+    if(e.penetrating){
+      // продовжуємо рух у напрямі (піксельно) — дозволено заходити у віртуальну клітину за межами поля
+      e.x += e.vx;
+      e.y += e.vy;
+
+      // цільова клітина (збережена або обчислена)
+      const wgx = (e.wallGx !== null) ? e.wallGx : Math.floor((e.x - OFFSET_X) / TILE);
+      const wgy = (e.wallGy !== null) ? e.wallGy : Math.floor((e.y - OFFSET_Y) / TILE);
+
+      const cellLeft   = OFFSET_X + wgx * TILE;
+      const cellTop    = OFFSET_Y + wgy * TILE;
+      const cellRight  = cellLeft + TILE;
+      const cellBottom = cellTop + TILE;
+
+      const left   = e.x - e.size/2;
+      const right  = e.x + e.size/2;
+      const top    = e.y - e.size/2;
+      const bottom = e.y + e.size/2;
+
+      // якщо повністю всередині цієї клітини (ціла ворогова область лежить в межах клітини),
+      // то **не реверсуємо миттєво**, а ставимо паузу TURN_PAUSE
+      const fullyInside = left >= cellLeft && right <= cellRight && top >= cellTop && bottom <= cellBottom;
+      if(fullyInside){
+        // зберігаємо оригінальну швидкість (якщо не збережена)
+        if(e.origVx === 0 && e.origVy === 0){
+          e.origVx = (e.vx !== 0) ? e.vx : 0;
+          e.origVy = (e.vy !== 0) ? e.vy : 0;
+        }
+        // зупиняємо ворога і чекаємо перед реверсом
+        e.vx = 0; e.vy = 0;
+        e.wait = TURN_PAUSE;
+        // залишаємо penetrating=true до моменту реверсу (у wait logic ми зробимо реверс)
+        // (це дає ефект: повністю зайшов -> зачекав -> вирушив назад)
+      }
+    } else {
+      // нормальний патруль — дивимось наступну клітину; якщо стіна або за межами, починаємо penetrate
+      if(e.vx !== 0){
+        const dir = Math.sign(e.vx);
+        const probeX = e.x + dir * (e.size/2 + Math.abs(e.vx));
+        const probeGx = Math.floor((probeX - OFFSET_X) / TILE);
+        const probeGy = Math.floor((e.y - OFFSET_Y) / TILE);
+
+        if(!inBounds(probeGx, probeGy) || map[probeGy]?.[probeGx] === 1){
+          // початок проникнення: зберегти oригінальні швидкості, включити penetrating і почати рух у напрямі
+          e.penetrating = true;
+          e.wallGx = probeGx;
+          e.wallGy = probeGy;
+          e.origVx = e.vx;
+          e.origVy = e.vy;
+          e.x += e.vx;
+          e.y += e.vy;
+        } else {
+          e.x += e.vx;
+        }
+      } else if(e.vy !== 0){
+        const dir = Math.sign(e.vy);
+        const probeY = e.y + dir * (e.size/2 + Math.abs(e.vy));
+        const probeGx = Math.floor((e.x - OFFSET_X) / TILE);
+        const probeGy = Math.floor((probeY - OFFSET_Y) / TILE);
+
+        if(!inBounds(probeGx, probeGy) || map[probeGy]?.[probeGx] === 1){
+          e.penetrating = true;
+          e.wallGx = probeGx;
+          e.wallGy = probeGy;
+          e.origVx = e.vx;
+          e.origVy = e.vy;
+          e.x += e.vx;
+          e.y += e.vy;
+        } else {
+          e.y += e.vy;
+        }
+      }
+      // обмеження у звичайних межах (коли не penetrating)
+      const minX = OFFSET_X + e.size/2;
+      const maxX = OFFSET_X + TILE * GRID_COLS - e.size/2;
+      const minY = OFFSET_Y + e.size/2;
+      const maxY = OFFSET_Y + TILE * GRID_ROWS - e.size/2;
+      if(e.x < minX) e.x = minX;
+      if(e.x > maxX) e.x = maxX;
+      if(e.y < minY) e.y = minY;
+      if(e.y > maxY) e.y = maxY;
+    }
+
+    // під час проникнення дозволяємо ворогу виходити за межі canvas ненабагато (щоб працював край поля)
+    if(e.penetrating){
+      const extMinX = OFFSET_X - TILE + e.size/2;
+      const extMaxX = OFFSET_X + TILE * GRID_COLS + TILE - e.size/2;
+      const extMinY = OFFSET_Y - TILE + e.size/2;
+      const extMaxY = OFFSET_Y + TILE * GRID_ROWS + TILE - e.size/2;
+      if(e.x < extMinX) e.x = extMinX;
+      if(e.x > extMaxX) e.x = extMaxX;
+      if(e.y < extMinY) e.y = extMinY;
+      if(e.y > extMaxY) e.y = extMaxY;
+    }
+
+    // зіткнення з гравцем (завжди)
+    if(rectsOverlap(player.x,player.y,player.size,player.size, e.x - e.size/2, e.y - e.size/2, e.size, e.size)){
+      resetKeys();
+      generateLevel(levelIndex);
+      return;
+    }
+  }
+
+  // перехід на наступний рівень
+  if(coinsTaken === coinsTotal){
+    if(inBounds(centerGX, centerGY) && map[centerGY][centerGX] === 3){
+      levelIndex++;
+      resetKeys();
+      generateLevel(levelIndex);
+      return;
+    }
+  }
+}
+
+/* =========== Відмалювання =========== */
+function draw(){
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  // фон поля
+  ctx.fillStyle = COLOR_PANEL;
+  ctx.fillRect(OFFSET_X, OFFSET_Y, TILE * GRID_COLS, TILE * GRID_ROWS);
+
+  // клітини
+  for(let gy=0; gy<GRID_ROWS; gy++){
+    for(let gx=0; gx<GRID_COLS; gx++){
+      const cell = map[gy][gx];
+      const px = OFFSET_X + gx * TILE;
+      const py = OFFSET_Y + gy * TILE;
+      if(cell === 1){
+        ctx.fillStyle = COLOR_WALL;
+        ctx.fillRect(px,py,TILE,TILE);
+      } else if(cell === 2){
+        ctx.beginPath();
+        ctx.fillStyle = COLOR_COIN;
+        ctx.arc(px + TILE/2, py + TILE/2, Math.max(4, Math.floor(TILE*0.28)), 0, Math.PI*2);
+        ctx.fill();
+      } else if(cell === 3){
+        ctx.fillStyle = COLOR_EXIT;
+        const s = Math.floor(TILE*0.62);
+        ctx.fillRect(px + Math.floor((TILE - s)/2), py + Math.floor((TILE - s)/2), s, s);
+      }
+    }
+  }
+
+  // гравець
+  ctx.fillStyle = COLOR_PLAYER;
+  ctx.fillRect(player.x, player.y, player.size, player.size);
+
+  // вороги
+  for(const e of enemies){
+    ctx.fillStyle = COLOR_ENEMY;
+    const ex = e.x - e.size/2;
+    const ey = e.y - e.size/2;
+    ctx.fillRect(ex, ey, e.size, e.size);
+  }
+}
+
+/* =========== HUD/Toast =========== */
+const lvlEl = document.getElementById('lvl');
+const coinEl = document.getElementById('coins');
+function updateHUD(){ lvlEl.textContent = `Рівень: ${levelIndex}`; coinEl.textContent = `Зірки: ${coinsTaken}/${coinsTotal}`; }
+const toast = document.getElementById('toastMsg');
+let toastTimer = null;
+function flashToast(text){
+  toast.textContent = text;
+  toast.classList.add('show');
+  if(toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(()=> toast.classList.remove('show'), 900);
+}
+
+/* =========== Головний цикл з dt =========== */
+function loop(ts){
+  if(lastTime === null) lastTime = ts;
+  const dt = Math.min(0.05, (ts - lastTime) / 1000); // обмежити dt, щоб уникнути великих стрибків
+  lastTime = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+/* старт */
+generateLevel(levelIndex);
+requestAnimationFrame(loop);
+
+</script>
+</body>
+</html>
